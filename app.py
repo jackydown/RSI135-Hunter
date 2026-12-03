@@ -2,10 +2,12 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-st.set_page_config(page_title='RSI135 V3.9.1 山河轮回 · 趋势确认',layout='wide')
+st.set_page_config(page_title='RSI135 V4.0 山河轮回 · 专业图表版',layout='wide')
 DEFAULT='000021 300346 300655 000063 000066 000100 002049 002156 002230 002371 300033 300136 300308 600584 603019'
 MAX_STOCKS=15
 from datetime import datetime, timezone, timedelta
@@ -128,13 +130,50 @@ def backtest(d,code,name,cost):
     for i in np.flatnonzero(d['信号'].ne('').to_numpy()):
         if i+1>=len(d): continue
         entry=d['开盘'].iloc[i+1]; kind=d['信号'].iloc[i]
-        for n in (5,10,20,30,60,90):
+        for n in (5,10,20,30,60,90,120,180):
             if i+n>=len(d): continue
             seg=d.iloc[i+1:i+n+1]; ret=(seg['收盘'].iloc[-1]/entry-1)*100
             out.append({'代码':code,'名称':name,'日期':d.index[i].date(),'信号':kind,'周期':n,'收益%':ret,'买区净收益%':ret-cost if kind=='买区' else np.nan,'最大不利波动%':(seg['最低'].min()/entry-1)*100,'最大有利波动%':(seg['最高'].max()/entry-1)*100})
     return out
 
-st.title('RSI135猎手 V3.9.1 · 山河轮回 · 趋势确认')
+def chart(d,code,name,lo,hi):
+    period=st.radio('图表周期',['日线','周线','月线'],horizontal=True,key='period_'+code)
+    count=st.selectbox('显示交易日',[60,120,250,500,1000],index=2,key='count_'+code)
+    x=d.copy()
+    for n in (20,60,120): x[f'MA{n}']=x['收盘'].rolling(n).mean()
+    if period!='日线':
+        rule='W-FRI' if period=='周线' else 'MS'
+        agg={'开盘':'first','收盘':'last','最高':'max','最低':'min','成交量':'sum','状态':'last'}
+        for k in ['RSI12','RSI27','RSI135','MA20','MA60','MA120']: agg[k]='last'
+        x['实际日期']=x.index; agg['实际日期']='last'
+        x=x.resample(rule).agg(agg).dropna(subset=['收盘']).set_index('实际日期')
+    x=x.loc[x.index>=d.tail(count).index[0]].copy()
+    fig=make_subplots(rows=3,cols=1,shared_xaxes=True,vertical_spacing=.035,row_heights=[.52,.16,.32])
+    fig.add_trace(go.Candlestick(x=x.index,open=x['开盘'],high=x['最高'],low=x['最低'],close=x['收盘'],name='K线',increasing_line_color='#ef5350',decreasing_line_color='#26a69a'),row=1,col=1)
+    for n,color in [(20,'#f1c453'),(60,'#bd86ef'),(120,'#d5dbe5')]:
+        fig.add_trace(go.Scatter(x=x.index,y=x[f'MA{n}'],name=f'MA{n}',line=dict(color=color,width=1)),row=1,col=1)
+    fig.add_trace(go.Bar(x=x.index,y=x['成交量'],name='成交量',marker_color=np.where(x['收盘']>=x['开盘'],'#ef5350','#26a69a')),row=2,col=1)
+    for n,color in [(12,'#f1c453'),(27,'#e589d5'),(135,'#51a9ff')]:
+        fig.add_trace(go.Scatter(x=x.index,y=x[f'RSI{n}'],name=f'RSI{n}',line=dict(color=color,width=2.5 if n==135 else 1.5)),row=3,col=1)
+    for bottom,top,color in [(0,min(20,lo),'#176a50'),(min(20,lo),lo,'#308d73'),(hi,max(80,hi),'#b87935'),(max(80,hi),100,'#c53939')]:
+        if top>bottom: fig.add_hrect(y0=bottom,y1=top,fillcolor=color,opacity=.15,line_width=0,row=3,col=1)
+    for level in sorted(set([20,lo,50,hi,80])): fig.add_hline(y=level,line_dash='dot',line_color='#718096',opacity=.65,row=3,col=1)
+    view=d.loc[d.index>=x.index[0]]
+    states={'深度超卖':'#25896a','底部企稳':'#25896a','低位复苏确认':'#25896a','顶部预警':'#d49a39','高位衰退确认':'#d94c4c','高位趋势保护':'#507cb5'}
+    groups=view['状态'].ne(view['状态'].shift()).cumsum()
+    for _,g in view.groupby(groups):
+        color=states.get(g['状态'].iloc[0]); end=g.index[-1]+pd.Timedelta(hours=18)
+        if color: fig.add_vrect(x0=g.index[0]-pd.Timedelta(hours=12),x1=end,fillcolor=color,opacity=.12,line_width=0,row=1,col=1)
+    for kind,color,symbol in [('买区','#39d5a0','triangle-up'),('卖区','#ff7474','triangle-down')]:
+        q=view[view['信号']==kind]; fig.add_trace(go.Scatter(x=q.index,y=q['最低']*.98 if kind=='买区' else q['最高']*1.02,mode='markers',name=kind,marker=dict(color=color,symbol=symbol,size=10)),row=1,col=1)
+    fig.update_layout(template='plotly_dark',height=680,margin=dict(l=5,r=5,t=15,b=10),hovermode='x unified',legend=dict(orientation='h',y=1.02,font=dict(size=10)),dragmode='pan',uirevision=code+period+str(count))
+    fig.update_xaxes(rangeslider_visible=False,showspikes=True,spikemode='across',spikesnap='cursor',rangebreaks=[dict(bounds=['sat','mon'])] if period=='日线' else [])
+    fig.update_yaxes(side='right',fixedrange=False,showgrid=True)
+    fig.update_yaxes(range=[0,100],row=3,col=1)
+    st.plotly_chart(fig,use_container_width=True,config={'scrollZoom':True,'displaylogo':False})
+    st.caption('绿底：超卖或修复；橙底：顶部预警；红底：衰退；蓝底：趋势保护。周/月K线仅聚合日线，RSI及均线仍为日线期末值；未完成周/月也显示。')
+
+st.title('RSI135猎手 V4.0 · 山河轮回 · 专业图表版')
 st.caption('日线研究工具｜区域迁徙确认｜多源前复权行情｜非交易指令')
 today=datetime.now(timezone(timedelta(hours=8))).date()
 expected=st.date_input('指定最新完整交易日（节假日或盘中请手动修改）',today-timedelta(days=1),max_value=today)
@@ -161,12 +200,12 @@ if st.button('开始扫描与回测',type='primary'):
                 d,name,source,attempts=f.result(); d=model(d,lo,hi,window); d.attrs["source"]=source; d.attrs["attempts"]=attempts; results[code]=(d,name)
             except Exception as e: errors.append({'代码':code,'错误':str(e)})
             progress.progress((i+1)/len(codes))
-    st.session_state['scan']=(results,errors,cost)
+    st.session_state['scan']=(results,errors,cost,lo,hi)
 if 'scan' in st.session_state:
-    results,errors,cost=st.session_state['scan']; summary=[]; records=[]; tracks=[]; trades=[]
+    results,errors,cost,scan_lo,scan_hi=st.session_state['scan']; summary=[]; records=[]; tracks=[]; trades=[]
     st.write(f'成功 {len(results)} 只，失败 {len(errors)} 只')
     if errors:
-        st.dataframe(pd.DataFrame(errors)); st.download_button('下载错误报告',pd.DataFrame(errors).to_csv(index=False).encode('utf-8-sig'),'V391_errors.csv','text/csv')
+        st.dataframe(pd.DataFrame(errors)); st.download_button('下载错误报告',pd.DataFrame(errors).to_csv(index=False).encode('utf-8-sig'),'V40_errors.csv','text/csv')
     for code,(d,name) in results.items():
         if d.attrs.get("attempts"):
             with st.expander(f"{code} 备用切换记录"): st.write(d.attrs["attempts"])
@@ -174,17 +213,17 @@ if 'scan' in st.session_state:
     def export(df,label,file):
         st.download_button(label,df.to_csv(index=False).encode('utf-8-sig'),file,'text/csv')
     if summary:
-        s=pd.DataFrame(summary); st.dataframe(s,use_container_width=True); export(s,'下载山河图','V391_山河图.csv'); export(pd.concat(tracks),'下载迁徙轨迹','V391_迁徙轨迹.csv')
-        code=st.selectbox('查看个股',list(results)); d,name=results[code]; st.subheader(name); st.download_button('下载该股前复权历史CSV',d[COLS[1:]].reset_index().assign(代码=code,名称=name,复权='前复权').to_csv(index=False).encode('utf-8-sig'),code+'.csv','text/csv'); st.line_chart(d[['收盘']].tail(250)); st.line_chart(d[['RSI12','RSI27','RSI135']].tail(250)); st.dataframe(d.loc[d['信号'].ne('')].tail(30))
+        s=pd.DataFrame(summary); st.dataframe(s,use_container_width=True); export(s,'下载山河图','V40_山河图.csv'); export(pd.concat(tracks),'下载迁徙轨迹','V40_迁徙轨迹.csv')
+        code=st.selectbox('查看个股',list(results)); d,name=results[code]; st.subheader(name); st.download_button('下载该股前复权历史CSV',d[COLS[1:]].reset_index().assign(代码=code,名称=name,复权='前复权').to_csv(index=False).encode('utf-8-sig'),code+'.csv','text/csv'); chart(d,code,name,scan_lo,scan_hi); st.dataframe(d.loc[d['信号'].ne('')].tail(30))
     if records:
         b=pd.DataFrame(records); st.subheader('历史信号事件回测'); st.caption('信号次日开盘入场，观察期末收盘计价；卖区收益为后续股价变化。非配对资金曲线；可能存在重叠样本。最大不利波动以入场价为基准，并非峰谷回撤。')
-        g=b.assign(方向命中=np.where(b['信号'].eq('买区'),b['买区净收益%']>0,b['收益%']<0)).groupby(['信号','周期']).agg(样本数=('收益%','size'),平均收益=('收益%','mean'),中位数收益=('收益%','median'),方向命中率=('方向命中','mean'),平均不利波动=('最大不利波动%','mean'),平均有利波动=('最大有利波动%','mean')).reset_index(); g['方向命中率']*=100; st.dataframe(g); export(b,'下载回测明细','V391_回测.csv'); export(g,'下载回测汇总','V391_回测汇总.csv')
+        g=b.assign(方向命中=np.where(b['信号'].eq('买区'),b['买区净收益%']>0,b['收益%']<0)).groupby(['信号','周期']).agg(样本数=('收益%','size'),平均收益=('收益%','mean'),中位数收益=('收益%','median'),方向命中率=('方向命中','mean'),平均不利波动=('最大不利波动%','mean'),平均有利波动=('最大有利波动%','mean')).reset_index(); g['方向命中率']*=100; st.dataframe(g); export(b,'下载回测明细','V40_回测.csv'); export(g,'下载回测汇总','V40_回测汇总.csv')
     st.subheader('完整交易闭环（单股独立模拟）')
     if trades:
-        t=pd.DataFrame(trades); closed=t[t['状态']=='已平仓']; st.dataframe(t); export(t,'下载交易闭环','V391_交易闭环.csv')
+        t=pd.DataFrame(trades); closed=t[t['状态']=='已平仓']; st.dataframe(t); export(t,'下载交易闭环','V40_交易闭环.csv')
         if len(closed):
             r=closed['净收益%']; wins=r[r>0]; losses=r[r<0]; ratio=wins.mean()/abs(losses.mean()) if len(wins) and len(losses) else np.nan
-            stats=pd.DataFrame([{'平仓数':len(r),'胜率%':100*(r>0).mean(),'平均净收益%':r.mean(),'中位数净收益%':r.median(),'盈亏比':ratio,'最差单笔峰谷回撤%':closed['峰谷回撤%'].min()}]); st.dataframe(stats); export(stats,'下载闭环汇总','V391_闭环汇总.csv')
+            stats=pd.DataFrame([{'平仓数':len(r),'胜率%':100*(r>0).mean(),'平均净收益%':r.mean(),'中位数净收益%':r.median(),'盈亏比':ratio,'最差单笔峰谷回撤%':closed['峰谷回撤%'].min()}]); st.dataframe(stats); export(stats,'下载闭环汇总','V40_闭环汇总.csv')
         st.caption('次日开盘模拟成交；跳过零成交量及一字K线，未成交信号不追单。未平仓不计入胜率。回撤按收盘路径估算，非组合回撤；未完整模拟涨跌停、滑点及资金约束。')
     else: st.info('暂无配对交易或未平仓记录')
     st.warning('缓存仅保存在云端实例，重启可能丢失；CSV复权声明由用户负责。请核对行情日期；盘中日线可能未完成。参数修改后需重新扫描。历史结果不代表未来表现。')
